@@ -5,6 +5,11 @@ from datetime import datetime, timedelta
 import xgboost as xgb
 import os
 import json
+from dotenv import load_dotenv
+from google import genai
+
+# Load environment variables
+load_dotenv()
 
 app = Flask(__name__)
 
@@ -65,6 +70,103 @@ def load_model():
     else:
         print("No saved model found. Will train on first data available.")
         model = None
+
+
+def _parse_genai_response(resp):
+    """Best-effort extraction of text from various genai response shapes."""
+    try:
+        if resp is None:
+            return None
+        if hasattr(resp, 'text'):
+            return resp.text
+        if hasattr(resp, 'output_text'):
+            return resp.output_text
+        # common container
+        if hasattr(resp, 'outputs') and len(getattr(resp, 'outputs') or []) > 0:
+            out0 = resp.outputs[0]
+            if hasattr(out0, 'output_text'):
+                return out0.output_text
+            # try nested content
+            if hasattr(out0, 'content') and len(out0.content) > 0:
+                part = out0.content[0]
+                if hasattr(part, 'text'):
+                    return part.text
+        # dict-like fallback
+        if isinstance(resp, dict):
+            # candidates -> text
+            c = resp.get('candidates') or resp.get('outputs') or resp.get('output')
+            if isinstance(c, list) and len(c) > 0:
+                first = c[0]
+                if isinstance(first, dict):
+                    # try common keys
+                    for k in ('content', 'text', 'output_text'):
+                        if k in first:
+                            v = first[k]
+                            if isinstance(v, list) and len(v) > 0 and isinstance(v[0], dict) and 'text' in v[0]:
+                                return v[0]['text']
+                            if isinstance(v, str):
+                                return v
+        # fallback to str
+        return str(resp)
+    except Exception:
+        return None
+
+
+def generate_with_gemini(prompt, api_key, model_name="gemini-2.5-flash"):
+    """Robust wrapper around genai client to handle multiple client versions.
+
+    Returns the generated text or None on failure.
+    """
+    try:
+        client = genai.Client(api_key=api_key)
+
+        # Try the newer/expected API first
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=[{"role": "user", "parts": [{"text": prompt}]}]
+            )
+            text = _parse_genai_response(resp)
+            if text:
+                return text
+        except TypeError as te:
+            # Signature mismatch — fall through to other attempts
+            pass
+
+        # Try alternative client methods if present
+        # 1) client.generate
+        try:
+            if hasattr(client, 'generate'):
+                resp = client.generate(model=model_name, prompt=prompt)
+                text = _parse_genai_response(resp)
+                if text:
+                    return text
+        except Exception:
+            pass
+
+        # 2) client.generate_text
+        try:
+            if hasattr(client, 'generate_text'):
+                resp = client.generate_text(model=model_name, prompt=prompt)
+                text = _parse_genai_response(resp)
+                if text:
+                    return text
+        except Exception:
+            pass
+
+        # 3) client.responses.generate (some versions)
+        try:
+            if hasattr(client, 'responses') and hasattr(client.responses, 'generate'):
+                resp = client.responses.generate(model=model_name, input=prompt)
+                text = _parse_genai_response(resp)
+                if text:
+                    return text
+        except Exception:
+            pass
+
+        return None
+    except Exception:
+        return None
 
 
 def retrain_model():
@@ -303,17 +405,34 @@ def get_aggregates(df):
     # Predicted 1 hour later
     pred_1h_later = predict_next_hour(df)
     
-    # Yesterday's hour-wise consumption
+    # Yesterday's hour-wise consumption (kept for backward compatibility)
     yesterday_start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     yesterday_end = yesterday_start + timedelta(days=1)
     mask_yesterday = (df['Timestamp'] >= yesterday_start) & (df['Timestamp'] < yesterday_end)
     df_yesterday = df[mask_yesterday].copy()
-    
+
     if len(df_yesterday) > 0:
         hourly_yesterday = df_yesterday.groupby(df_yesterday['Timestamp'].dt.hour)['Electricity_Consumed'].sum().to_dict()
         hourly_yesterday = {int(k): float(v) for k, v in hourly_yesterday.items()}
     else:
         hourly_yesterday = {}
+
+    # Value at the exact same timestamp yesterday (e.g., 2024-04-11 04:30 for now=2024-04-12 04:30)
+    yesterday_same_timestamp = None
+    try:
+        target_yesterday = now - timedelta(days=1)
+        mask_same_ts = (df['Timestamp'] == target_yesterday)
+        if mask_same_ts.any():
+            yesterday_same_timestamp = float(df.loc[mask_same_ts, 'Electricity_Consumed'].iloc[0])
+        else:
+            # fallback: try matching by time of day (same hour+minute) on yesterday's date
+            target_date = target_yesterday.date()
+            target_time = target_yesterday.time()
+            mask_date = (df['Timestamp'].dt.date == target_date) & (df['Timestamp'].dt.time == target_time)
+            if mask_date.any():
+                yesterday_same_timestamp = float(df.loc[mask_date, 'Electricity_Consumed'].iloc[0])
+    except Exception:
+        yesterday_same_timestamp = None
     
     # Last week's day-wise consumption
     week_start = now - timedelta(days=7)
@@ -332,6 +451,26 @@ def get_aggregates(df):
         hourly_week = {int(k): float(v) for k, v in hourly_week.items()}
     else:
         hourly_week = {}
+
+    # Weekly average for the exact same timestamp (same hour+minute) across the past 7 days
+    weekly_same_timestamp_values = []
+    try:
+        for d in range(1, 8):
+            ts_day = now - timedelta(days=d)
+            # exact timestamp match first
+            mask_exact = (df['Timestamp'] == ts_day)
+            if mask_exact.any():
+                weekly_same_timestamp_values.append(float(df.loc[mask_exact, 'Electricity_Consumed'].iloc[0]))
+                continue
+
+            # fallback: match by date and time-of-day
+            mask_date_time = (df['Timestamp'].dt.date == ts_day.date()) & (df['Timestamp'].dt.time == ts_day.time())
+            if mask_date_time.any():
+                weekly_same_timestamp_values.append(float(df.loc[mask_date_time, 'Electricity_Consumed'].iloc[0]))
+    except Exception:
+        weekly_same_timestamp_values = []
+
+    weekly_avg_same_timestamp = float(np.mean(weekly_same_timestamp_values)) if len(weekly_same_timestamp_values) > 0 else 0
     
     # Calculate total for yesterday and this week
     total_yesterday = sum(hourly_yesterday.values()) if hourly_yesterday else 0
@@ -346,7 +485,9 @@ def get_aggregates(df):
         "daily_week": daily_week,
         "total_week": total_week,
         "hourly_week": hourly_week,
-        "timestamp": str(now)
+        "timestamp": str(now),
+        "yesterday_same_timestamp": yesterday_same_timestamp,
+        "weekly_avg_same_timestamp": weekly_avg_same_timestamp
     }
 
 
@@ -560,6 +701,121 @@ def predict():
             "traceback": traceback.format_exc()
         }), 500
 
+@app.route('/api/notification', methods=['GET'])
+def get_notification():
+    """
+    Generate a smart energy notification using Gemini AI.
+    Returns a concise emoji-rich message.
+    """
+
+    try:
+        # ------------------------------------------------------------
+        # 1. API KEY CHECK
+        # ------------------------------------------------------------
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            return jsonify({
+                "notification": "⚡ Smart meter active. Check your energy dashboard.",
+                "fallback": True,
+                "error": "Missing GEMINI_API_KEY"
+            }), 200
+
+        # ------------------------------------------------------------
+        # 2. LOAD DATA + STATS
+        # ------------------------------------------------------------
+        df = load_and_process_data()
+        stats = get_aggregates(df)
+
+        now = pd.to_datetime(stats["timestamp"])
+        current_hour = now.hour
+
+        current = stats["current"]
+        before_1h = stats["before_1h"]
+        predicted = stats["pred_1h_later"]
+
+        # use exact-timestamp values returned by get_aggregates
+        yesterday_same_ts = stats.get("yesterday_same_timestamp")
+        weekly_avg_same_ts = stats.get("weekly_avg_same_timestamp", 0)
+
+        # ------------------------------------------------------------
+        # 3. PREPARE PROMPT: send raw stats to Gemini (no local percent math)
+        # ------------------------------------------------------------
+        # Build a compact JSON payload of the stats and pass it to Gemini.
+        try:
+            stats_payload = json.dumps(stats, default=str)
+        except Exception:
+            stats_payload = str(stats)
+
+        prompt = f"""
+You are an energy usage notification assistant. Use common sense.
+Do NOT compute percentage changes locally — do not output any percent numbers.
+Generate ONE short mobile notification (max 2 sentences), emoji-rich and friendly.
+
+Data (JSON):
+{stats_payload}
+
+Rules:
+- Be concise (2 sentences max)
+- Use emojis (⚡💡📉📈✅⚠️)
+- Prefer plain language and actionable suggestions when helpful
+- Do not include percent figures; describe increases/decreases qualitatively
+- No labels or markdown
+
+Generate the notification now:
+"""
+
+        # ------------------------------------------------------------
+        # 4. GEMINI CALL (use wrapper)
+        # ------------------------------------------------------------
+        notification_text = generate_with_gemini(prompt, api_key, model_name="gemini-2.5-flash")
+        if not notification_text:
+            raise Exception("Gemini generate returned no content")
+        notification_text = notification_text.strip()
+
+        # ------------------------------------------------------------
+        # 6. SUCCESS RESPONSE
+        # ------------------------------------------------------------
+        return jsonify({
+            "notification": notification_text,
+            "timestamp": str(now),
+            "stats_summary": {
+                "current_wh": round(current, 1),
+                "before_1h_wh": round(before_1h, 1) if before_1h is not None else None,
+                "predicted_wh": round(predicted, 1) if predicted is not None else None,
+                "yesterday_same_timestamp_wh": round(yesterday_same_ts, 1) if yesterday_same_ts is not None else None,
+                "weekly_avg_same_timestamp_wh": round(weekly_avg_same_ts, 1)
+            },
+            "fallback": False
+        }), 200
+
+    # ------------------------------------------------------------
+    # 7. FALLBACK (NO GEMINI)
+    # ------------------------------------------------------------
+    except Exception as e:
+        try:
+            df = load_and_process_data()
+            stats = get_aggregates(df)
+
+            current = stats["current"]
+            before = stats["before_1h"]
+
+            if current > before:
+                msg = f"⚠️ Usage is rising at {current:.0f} Wh. Consider checking active appliances. 💡"
+            else:
+                msg = f"✅ Usage looks good at {current:.0f} Wh. Keep it up! ⚡"
+
+            return jsonify({
+                "notification": msg,
+                "fallback": True,
+                "error": str(e)
+            }), 200
+
+        except Exception as final_error:
+            return jsonify({
+                "notification": "⚡ Energy monitoring active. Open dashboard for details.",
+                "fallback": True,
+                "error": str(final_error)
+            }), 200
 
 @app.route('/api/history', methods=['GET'])
 def get_history():
@@ -758,6 +1014,7 @@ if __name__ == '__main__':
     print("\n📈 PREDICTION & STATS:")
     print("  GET  /api/stats             - Current, 1h before/after, daily/weekly stats")
     print("  POST /api/predict           - Make custom prediction")
+    print("  GET  /api/notification      - AI-generated smart notification 🤖✨")
     print("\n🤖 MODEL MANAGEMENT:")
     print("  GET  /api/model_status      - Training progress & status")
     print("  POST /api/retrain           - Manually trigger retraining")
