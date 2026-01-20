@@ -1,0 +1,8 @@
+pandas
+numpy
+flask
+xgboost
+scikit-learn
+python-dotenv
+google-genai
+requests
